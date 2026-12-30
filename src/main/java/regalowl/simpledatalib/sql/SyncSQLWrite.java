@@ -29,6 +29,9 @@ public class SyncSQLWrite {
 	public synchronized void writeQueue() {
 		if (queue == null || queue.isEmpty()) {return;}
 		DatabaseConnection database = pool.getDatabaseConnection();
+		if (database == null) {
+			return;
+		}
 		WriteResult result = database.write(queue);
 		if (result.getStatus() == WriteResultType.SUCCESS) {
 			if (sw.logSQL() && result.hasSuccessfulSQL()) {

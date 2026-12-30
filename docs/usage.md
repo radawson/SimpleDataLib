@@ -87,6 +87,23 @@ deleteWhere.put("name", "John");
 sw.performDelete("users", deleteWhere);
 ```
 
+### Synchronous write sessions
+
+`SQLWrite.addToQueue` writes asynchronously unless a synchronous session is open. Pair every `writeSync(true)` with `writeSync(false)` in `finally`. Do not restore a previously observed `writeSync()` value: overlapping sessions used to leave synchronous mode enabled, which parked later statements in the sync queue where the write task never executed them.
+
+```java
+SQLWrite sw = sdl.getSQLManager().getSQLWrite();
+sw.writeSync(true);
+try {
+    sw.performInsert("users", values);
+    sw.writeSyncQueue();
+} finally {
+    sw.writeSync(false);
+}
+```
+
+Call `flushPendingWrites()` to persist both queues immediately. The flush waits for any in-flight write-task batch, then writes remaining statements in queue order. If the pending count stays unchanged across several write-task cycles, SimpleDataLib logs a warning with the pending async and sync counts.
+
 ### Writing Data (Modern Async API)
 
 ```java
@@ -559,7 +576,7 @@ tasks.shadowJar {
 ## Tips & Best Practices
 
 1. **Initialize Early**: Initialize in plugin `onEnable()`
-2. **Shutdown Properly**: Always call `shutDown()` in `onDisable()`
+2. **Shutdown Properly**: Always call `shutDown()` in `onDisable()`. Shutdown flushes both the async write queue and the synchronous write queue.
 3. **Close Resources**: Always close QueryResult and connections
 4. **Use Async**: Use async operations for writes when possible
 5. **Handle Errors**: Implement proper error handling

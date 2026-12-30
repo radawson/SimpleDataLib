@@ -56,6 +56,8 @@ dependencies {
     // Testing
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
+    testRuntimeOnly("org.xerial:sqlite-jdbc:3.49.1.0")
+    testRuntimeOnly("org.yaml:snakeyaml:2.2")
 }
 
 tasks.withType<JavaCompile> {
@@ -66,7 +68,8 @@ tasks.test {
     useJUnitPlatform()
     // Don't fail if no tests are discovered (useful during development)
     failOnNoDiscoveredTests = false
-    // Skip tests during build (tests can be run separately)
-    enabled = false
+    // Tests are part of the normal verification path so queued-write
+    // regressions fail the build instead of being skipped.
+    enabled = true
 }
 

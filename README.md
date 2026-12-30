@@ -35,6 +35,8 @@ sdl.getSQLManager().createDatabase();
 
 **Note:** SimpleDataLib now uses HikariCP for connection pooling, providing better performance and connection management. The connection pool size can be configured using `setConnectionPoolSize()`.
 
+Queued writes are executed by a background write task. `shutDown()` and `flushPendingWrites()` persist anything still queued. If that queue stops draining, SimpleDataLib logs a warning.
+
 An example database write (traditional queue-based):
 ```
 SQLWrite sw = sdl.getSQLManager().getSQLWrite();
