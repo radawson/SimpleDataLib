@@ -48,8 +48,8 @@ public class SQLManager {
 	 * Shuts down the database and writes any remaining SQL statements.
 	 */
 	public void shutDown() {
-		if (pool != null) pool.shutDown();
 		if (sw != null) sw.shutDown();
+		if (pool != null) pool.shutDown();
 		if (dataSource != null && !dataSource.isClosed()) {
 			dataSource.close();
 		}
@@ -245,13 +245,15 @@ public class SQLManager {
 	 * Writes all stored tables to the database.
 	 */
 	public void saveTables() {
-		boolean writeState = sw.writeSync();
 		sw.writeSync(true);
-		for (Table t:tables) {
-			t.save();
+		try {
+			for (Table t:tables) {
+				t.save();
+			}
+			sw.writeSyncQueue();
+		} finally {
+			sw.writeSync(false);
 		}
-		sw.writeSyncQueue();
-		sw.writeSync(writeState);
 	}
 	/**
 	 * Attempts to load all table data from the database.

@@ -121,20 +121,24 @@ public class Table {
 	 * Adds the table creation statement to the synchronous SQL Write queue.  The table will be saved whenever the queue is written.
 	 */
 	public void save() {
-		boolean state = sw.writeSync();
 		sw.writeSync(true);
-		sw.addToQueue(getCreateStatement(fields, false));
-		sw.writeSync(state);
+		try {
+			sw.addToQueue(getCreateStatement(fields, false));
+		} finally {
+			sw.writeSync(false);
+		}
 	}
 	/**
 	 * Synchronously saves the table to the database immediately.
 	 */
 	public void saveNow() {
-		boolean state = sw.writeSync();
 		sw.writeSync(true);
-		sw.addToQueue(getCreateStatement(fields, false));
-		sw.writeSyncQueue();
-		sw.writeSync(state);
+		try {
+			sw.addToQueue(getCreateStatement(fields, false));
+			sw.writeSyncQueue();
+		} finally {
+			sw.writeSync(false);
+		}
 	}
 
 	
@@ -231,19 +235,21 @@ public class Table {
 				newFields.add(f);
 			}
 		}
-		boolean state = sw.writeSync();
 		sw.writeSync(true);
-		sw.addToQueue(getCreateStatement(newFields, true));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(fields) + ") SELECT " + getFieldNameString(fields) + " FROM " + name);
-		sw.addToQueue("DROP TABLE " + name );
-		sw.addToQueue(getCreateStatement(newFields, false));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
-		sw.addToQueue("DROP TABLE " + name + "_temp");
-		sw.writeSyncQueue();
-		fields = newFields;
-		sw.writeSync(state);
+		try {
+			sw.addToQueue(getCreateStatement(newFields, true));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(fields) + ") SELECT " + getFieldNameString(fields) + " FROM " + name);
+			sw.addToQueue("DROP TABLE " + name );
+			sw.addToQueue(getCreateStatement(newFields, false));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
+			sw.addToQueue("DROP TABLE " + name + "_temp");
+			sw.writeSyncQueue();
+			fields = newFields;
+		} finally {
+			sw.writeSync(false);
+		}
 	}
 	
 	/**
@@ -255,19 +261,21 @@ public class Table {
 		if (newFields.contains(field)) {
 			newFields.remove(field);
 		}
-		boolean state = sw.writeSync();
 		sw.writeSync(true);
-		sw.addToQueue(getCreateStatement(newFields, true));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name);
-		sw.addToQueue("DROP TABLE " + name );
-		sw.addToQueue(getCreateStatement(newFields, false));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
-		sw.addToQueue("DROP TABLE " + name + "_temp");
-		sw.writeSyncQueue();
-		fields = newFields;
-		sw.writeSync(state);
+		try {
+			sw.addToQueue(getCreateStatement(newFields, true));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name);
+			sw.addToQueue("DROP TABLE " + name );
+			sw.addToQueue(getCreateStatement(newFields, false));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
+			sw.addToQueue("DROP TABLE " + name + "_temp");
+			sw.writeSyncQueue();
+			fields = newFields;
+		} finally {
+			sw.writeSync(false);
+		}
 	}
 	
 	/**
@@ -285,19 +293,21 @@ public class Table {
 		} else {
 			return;
 		}
-		boolean state = sw.writeSync();
 		sw.writeSync(true);
-		sw.addToQueue(getCreateStatement(newFields, true));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(fields) + " FROM " + name);
-		sw.addToQueue("DROP TABLE " + name );
-		sw.addToQueue(getCreateStatement(newFields, false));
-		sw.writeSyncQueue();
-		sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
-		sw.addToQueue("DROP TABLE " + name + "_temp");
-		sw.writeSyncQueue();
-		fields = newFields;
-		sw.writeSync(state);
+		try {
+			sw.addToQueue(getCreateStatement(newFields, true));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "_temp (" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(fields) + " FROM " + name);
+			sw.addToQueue("DROP TABLE " + name );
+			sw.addToQueue(getCreateStatement(newFields, false));
+			sw.writeSyncQueue();
+			sw.addToQueue("INSERT INTO " + name + "(" + getFieldNameString(newFields) + ") SELECT " + getFieldNameString(newFields) + " FROM " + name + "_temp");
+			sw.addToQueue("DROP TABLE " + name + "_temp");
+			sw.writeSyncQueue();
+			fields = newFields;
+		} finally {
+			sw.writeSync(false);
+		}
 	}
 
 	@Override

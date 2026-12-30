@@ -12,13 +12,9 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-
-
-
-
-
-
+import java.util.concurrent.locks.ReentrantLock;
 
 
 
@@ -43,10 +39,21 @@ public class SQLWrite {
 	private AtomicBoolean writeActive = new AtomicBoolean();
     private ScheduledFuture<?> writeTaskFuture;
 
-    private AtomicBoolean writeSync = new AtomicBoolean();
+    /**
+     * Serializes synchronous write sessions so overlapping callers cannot
+     * restore a stale {@code writeSync} snapshot and leave async writes stuck
+     * in {@link SyncSQLWrite}. Nested sessions on the same thread are counted
+     * by {@link #writeSyncDepth}.
+     */
+    private final ReentrantLock writeSyncLock = new ReentrantLock();
+    private final AtomicInteger writeSyncDepth = new AtomicInteger();
     private SyncSQLWrite ssw;
     
     private ScheduledExecutorService scheduler;
+    private final WriteTask writeTask = new WriteTask();
+    private final AtomicInteger stalledDrainCycles = new AtomicInteger();
+    private final AtomicInteger lastPendingWrites = new AtomicInteger();
+    private static final int STALLED_DRAIN_CYCLES_BEFORE_WARNING = 2;
     
 	public SQLWrite(SimpleDataLib sdl, ConnectionPool pool, long writeTaskInterval) {
 		this.sdl = sdl;
@@ -57,7 +64,7 @@ public class SQLWrite {
 		queueCounter.set(0);
 		processNext.set(0);
 		writeActive.set(false);
-		writeSync.set(false);
+		writeSyncDepth.set(0);
 		
 		// Use ScheduledExecutorService instead of Timer
 		scheduler = new ScheduledThreadPoolExecutor(1, r -> {
@@ -65,14 +72,14 @@ public class SQLWrite {
 			t.setDaemon(true);
 			return t;
 		});
-		writeTaskFuture = scheduler.scheduleWithFixedDelay(new WriteTask(), writeTaskInterval, writeTaskInterval, TimeUnit.MILLISECONDS);
+		writeTaskFuture = scheduler.scheduleWithFixedDelay(writeTask, writeTaskInterval, writeTaskInterval, TimeUnit.MILLISECONDS);
 	}
 	
 	
 
 	public void addToQueue(WriteStatement statement) {
 		if (statement == null) {return;}
-		if (writeSync.get()) {
+		if (writeSync()) {
 			ssw.addToQueue(statement);
 		} else {
 			writeQueue.put(queueCounter.getAndIncrement(), statement);
@@ -109,23 +116,30 @@ public class SQLWrite {
     	
     	@Override
 		public synchronized void run() {
+			drainAsyncQueue();
+			if (!writeSync() && ssw.getQueueSize() > 0) {
+				ssw.writeQueue();
+			}
+			warnIfWritesAreNotDraining();
+		}
+
+		/**
+		 * Writes every statement currently in the async queue.
+		 */
+		private synchronized void drainAsyncQueue() {
 			if (writeQueue.isEmpty()) {return;}
 			writeActive.set(true);
 			DatabaseConnection database = pool.getDatabaseConnection();
 			if (database == null) {
 				writeActive.set(false);
+				sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] SQL write task could not get a database connection. "
+						+ writeQueue.size() + " queued statement(s) are waiting.", null, LogLevel.SEVERE));
 				return;
 			}
 			
 			try {
 				writeData.clear();
-				while (!writeQueue.isEmpty()) {
-					WriteStatement currentStatement = writeQueue.get(processNext.get());
-					if (currentStatement != null) {
-						writeData.add(currentStatement);
-					}
-					writeQueue.remove(processNext.getAndIncrement());
-				}
+				collectQueuedStatements(writeData);
 				write(database);
 			} finally {
 				pool.returnConnection(database);
@@ -146,6 +160,10 @@ public class SQLWrite {
 				if (result.hasRemainingSQL()) {
 					addWriteStatementsToQueue(result.getRemainingSQL());
 				}
+			} else if (result.getStatus() == WriteResultType.DISABLED) {
+				addWriteStatementsToQueue(writeDataCopy);
+				sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] SQL writes are disabled. "
+						+ writeDataCopy.size() + " statement(s) were returned to the queue.", null, LogLevel.SEVERE));
 			}
 			writeDataCopy.clear();
 		}
@@ -154,12 +172,67 @@ public class SQLWrite {
 			return new ArrayList<>(writeData);
 		}
     }
-	
-	
 
+	/**
+	 * Moves queued statements into {@code destination} in insertion order.
+	 * Missing keys are skipped so a hole cannot stall the writer.
+	 *
+	 * @param destination collected statements
+	 */
+	private void collectQueuedStatements(ArrayList<WriteStatement> destination) {
+		int skipped = 0;
+		while (!writeQueue.isEmpty() && skipped <= writeQueue.size() + 1) {
+			WriteStatement currentStatement = writeQueue.get(processNext.get());
+			if (currentStatement != null) {
+				destination.add(currentStatement);
+				writeQueue.remove(processNext.getAndIncrement());
+				skipped = 0;
+			} else {
+				processNext.incrementAndGet();
+				skipped++;
+			}
+		}
+		if (!writeQueue.isEmpty()) {
+			for (Long key : writeQueue.keySet()) {
+				WriteStatement leftover = writeQueue.remove(key);
+				if (leftover != null) {
+					destination.add(leftover);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Logs a warning when queued writes stay pending across write-task cycles.
+	 */
+	private void warnIfWritesAreNotDraining() {
+		int pending = getPendingWriteCount();
+		int previous = lastPendingWrites.getAndSet(pending);
+		if (pending > 0 && pending >= previous) {
+			int cycles = stalledDrainCycles.incrementAndGet();
+			if (cycles >= STALLED_DRAIN_CYCLES_BEFORE_WARNING) {
+				sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] Queued SQL writes are not draining. "
+						+ pending + " statement(s) pending (async=" + writeQueue.size()
+						+ ", sync=" + ssw.getQueueSize() + ", writeSync=" + writeSync()
+						+ "). Changes may be lost if the server stops before the queue is flushed.",
+						null, LogLevel.SEVERE));
+			}
+		} else {
+			stalledDrainCycles.set(0);
+		}
+	}
+	
+	
 
 	public int getBufferSize() {
 		return writeQueue.size();
+	}
+
+	/**
+	 * @return statements waiting in the async queue plus the sync queue
+	 */
+	public int getPendingWriteCount() {
+		return writeQueue.size() + ssw.getQueueSize();
 	}
 
 
@@ -179,15 +252,26 @@ public class SQLWrite {
 				Thread.currentThread().interrupt();
 			}
 		}
-		
-		// Get active statements from the last write task
-		WriteTask lastTask = new WriteTask();
-		addWriteStatementsToQueue(lastTask.getActiveStatements());
-		
+
+		flushPendingWrites();
+	}
+
+	/**
+	 * Writes every pending async and sync statement immediately.
+	 * Safe to call while the write task is running and during plugin disable.
+	 */
+	public synchronized void flushPendingWrites() {
+		if (ssw.getQueueSize() > 0) {
+			ssw.writeQueue();
+		}
+		if (writeQueue.size() == 0) {return;}
 		DatabaseConnection dbConnection = pool.getDatabaseConnection();
 		if (dbConnection != null) {
 			saveQueue(dbConnection);
 			pool.returnConnection(dbConnection);
+		} else {
+			sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] Could not flush the SQL queue: no database connection. "
+					+ writeQueue.size() + " statement(s) were not written.", null, LogLevel.SEVERE));
 		}
 	}
 
@@ -195,10 +279,7 @@ public class SQLWrite {
 		if (writeQueue.size() == 0) {return;}
 		sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "]Saving the remaining SQL queue: [" + writeQueue.size() + " statements].  Please wait.", null, LogLevel.INFO));
 		ArrayList<WriteStatement> writeArray = new ArrayList<WriteStatement>();
-		while (writeQueue.size() > 0) {
-			writeArray.add(writeQueue.get(processNext.get()));
-			writeQueue.remove(processNext.getAndIncrement());
-		}
+		collectQueuedStatements(writeArray);
 		WriteResult result = database.write(writeArray);
 		if (result.getStatus() == WriteResultType.SUCCESS) {
 			if (logSQL.get() && result.hasSuccessfulSQL()) {
@@ -227,7 +308,7 @@ public class SQLWrite {
 	}
 
 
-
+	
 	
 	public void performInsert(String table, HashMap<String, String> values) {
 		addToQueue(getInsertStatement(table, values));
@@ -320,11 +401,55 @@ public class SQLWrite {
 	public boolean logSQL() {
 		return logSQL.get();
 	}
+	/**
+	 * @return {@code true} while a synchronous write session is open
+	 */
 	public boolean writeSync() {
-		return writeSync.get();
+		return writeSyncDepth.get() > 0;
 	}
+	/**
+	 * Opens or closes a synchronous write session.
+	 *
+	 * <p>{@code writeSync(true)} starts a session and must be paired with
+	 * {@code writeSync(false)} on the same thread, typically in {@code finally}.
+	 * Restoring a previously observed {@code true} value is not supported:
+	 * overlapping callers used to leave the flag stuck on, which sent later
+	 * {@code addToQueue} statements into the sync queue where the write task
+	 * never executed them.
+	 *
+	 * @param state {@code true} to enter a session, {@code false} to leave one
+	 */
 	public void writeSync(boolean state) {
-		writeSync.set(state);
+		if (state) {
+			beginWriteSync();
+		} else {
+			endWriteSync();
+		}
+	}
+	/**
+	 * Starts a reentrant synchronous write session. Nested calls from the same
+	 * thread are allowed. Other threads block until the session ends.
+	 */
+	public void beginWriteSync() {
+		writeSyncLock.lock();
+		writeSyncDepth.incrementAndGet();
+	}
+	/**
+	 * Ends one synchronous write session started by {@link #beginWriteSync()}
+	 * or {@link #writeSync(boolean)}.
+	 */
+	public void endWriteSync() {
+		if (!writeSyncLock.isHeldByCurrentThread()) {
+			return;
+		}
+		try {
+			int depth = writeSyncDepth.decrementAndGet();
+			if (depth < 0) {
+				writeSyncDepth.set(0);
+			}
+		} finally {
+			writeSyncLock.unlock();
+		}
 	}
 	public int getSyncQueueSize() {
 		return ssw.getQueueSize();
