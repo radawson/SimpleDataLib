@@ -102,7 +102,7 @@ try {
 }
 ```
 
-Call `flushPendingWrites()` to persist both queues immediately. If queued writes stop draining, SimpleDataLib logs a warning with the pending async and sync counts.
+Call `flushPendingWrites()` to persist both queues immediately. The flush waits for any in-flight write-task batch, then writes remaining statements in queue order. If the pending count stays unchanged across several write-task cycles, SimpleDataLib logs a warning with the pending async and sync counts.
 
 ### Writing Data (Modern Async API)
 

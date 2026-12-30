@@ -10,10 +10,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 
@@ -29,15 +28,18 @@ public class SQLWrite {
 	private SimpleDataLib sdl;
 	private ConnectionPool pool;
 	
-	private ConcurrentHashMap<Long, WriteStatement> writeQueue = new ConcurrentHashMap<Long, WriteStatement>();
-	private AtomicLong queueCounter = new AtomicLong();
-	private AtomicLong processNext = new AtomicLong();
+	private ConcurrentLinkedQueue<WriteStatement> writeQueue = new ConcurrentLinkedQueue<WriteStatement>();
 	
 	private AtomicBoolean logWriteErrors = new AtomicBoolean();;
     private AtomicBoolean logSQL = new AtomicBoolean();
     
 	private AtomicBoolean writeActive = new AtomicBoolean();
     private ScheduledFuture<?> writeTaskFuture;
+    /**
+     * Serializes the background write task and {@link #flushPendingWrites()} so
+     * they cannot drain {@link #writeQueue} at the same time.
+     */
+    private final Object drainLock = new Object();
 
     /**
      * Serializes synchronous write sessions so overlapping callers cannot
@@ -53,7 +55,7 @@ public class SQLWrite {
     private final WriteTask writeTask = new WriteTask();
     private final AtomicInteger stalledDrainCycles = new AtomicInteger();
     private final AtomicInteger lastPendingWrites = new AtomicInteger();
-    private static final int STALLED_DRAIN_CYCLES_BEFORE_WARNING = 2;
+    private static final int STALLED_DRAIN_CYCLES_BEFORE_WARNING = 4;
     
 	public SQLWrite(SimpleDataLib sdl, ConnectionPool pool, long writeTaskInterval) {
 		this.sdl = sdl;
@@ -61,8 +63,6 @@ public class SQLWrite {
 		ssw = new SyncSQLWrite(pool, this);
 		logWriteErrors.set(true);
 		logSQL.set(false);
-		queueCounter.set(0);
-		processNext.set(0);
 		writeActive.set(false);
 		writeSyncDepth.set(0);
 		
@@ -82,7 +82,7 @@ public class SQLWrite {
 		if (writeSync()) {
 			ssw.addToQueue(statement);
 		} else {
-			writeQueue.put(queueCounter.getAndIncrement(), statement);
+			writeQueue.add(statement);
 		}
 	}
 	public void addWriteStatementsToQueue(List<WriteStatement> statements) {
@@ -115,18 +115,18 @@ public class SQLWrite {
     	private final ArrayList<WriteStatement> writeData = new ArrayList<>();
     	
     	@Override
-		public synchronized void run() {
-			drainAsyncQueue();
-			if (!writeSync() && ssw.getQueueSize() > 0) {
-				ssw.writeQueue();
+		public void run() {
+			synchronized (drainLock) {
+				drainAsyncQueue();
+				drainLeftoverSyncQueue();
+				warnIfWritesAreNotDraining();
 			}
-			warnIfWritesAreNotDraining();
 		}
 
 		/**
 		 * Writes every statement currently in the async queue.
 		 */
-		private synchronized void drainAsyncQueue() {
+		private void drainAsyncQueue() {
 			if (writeQueue.isEmpty()) {return;}
 			writeActive.set(true);
 			DatabaseConnection database = pool.getDatabaseConnection();
@@ -175,30 +175,30 @@ public class SQLWrite {
 
 	/**
 	 * Moves queued statements into {@code destination} in insertion order.
-	 * Missing keys are skipped so a hole cannot stall the writer.
 	 *
 	 * @param destination collected statements
 	 */
 	private void collectQueuedStatements(ArrayList<WriteStatement> destination) {
-		int skipped = 0;
-		while (!writeQueue.isEmpty() && skipped <= writeQueue.size() + 1) {
-			WriteStatement currentStatement = writeQueue.get(processNext.get());
-			if (currentStatement != null) {
-				destination.add(currentStatement);
-				writeQueue.remove(processNext.getAndIncrement());
-				skipped = 0;
-			} else {
-				processNext.incrementAndGet();
-				skipped++;
-			}
+		WriteStatement currentStatement;
+		while ((currentStatement = writeQueue.poll()) != null) {
+			destination.add(currentStatement);
 		}
-		if (!writeQueue.isEmpty()) {
-			for (Long key : writeQueue.keySet()) {
-				WriteStatement leftover = writeQueue.remove(key);
-				if (leftover != null) {
-					destination.add(leftover);
-				}
+	}
+
+	/**
+	 * Writes leftover sync-queue statements only when no session is open.
+	 * The lock is held across the write so a session cannot start mid-batch.
+	 */
+	private void drainLeftoverSyncQueue() {
+		if (!writeSyncLock.tryLock()) {
+			return;
+		}
+		try {
+			if (writeSyncDepth.get() == 0 && ssw.getQueueSize() > 0) {
+				ssw.writeQueue();
 			}
+		} finally {
+			writeSyncLock.unlock();
 		}
 	}
 
@@ -208,9 +208,9 @@ public class SQLWrite {
 	private void warnIfWritesAreNotDraining() {
 		int pending = getPendingWriteCount();
 		int previous = lastPendingWrites.getAndSet(pending);
-		if (pending > 0 && pending >= previous) {
+		if (pending > 0 && pending == previous) {
 			int cycles = stalledDrainCycles.incrementAndGet();
-			if (cycles >= STALLED_DRAIN_CYCLES_BEFORE_WARNING) {
+			if (cycles == STALLED_DRAIN_CYCLES_BEFORE_WARNING) {
 				sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] Queued SQL writes are not draining. "
 						+ pending + " statement(s) pending (async=" + writeQueue.size()
 						+ ", sync=" + ssw.getQueueSize() + ", writeSync=" + writeSync()
@@ -258,20 +258,30 @@ public class SQLWrite {
 
 	/**
 	 * Writes every pending async and sync statement immediately.
+	 * Waits for an in-flight write task batch, then drains both queues.
 	 * Safe to call while the write task is running and during plugin disable.
 	 */
-	public synchronized void flushPendingWrites() {
-		if (ssw.getQueueSize() > 0) {
-			ssw.writeQueue();
-		}
-		if (writeQueue.size() == 0) {return;}
-		DatabaseConnection dbConnection = pool.getDatabaseConnection();
-		if (dbConnection != null) {
-			saveQueue(dbConnection);
-			pool.returnConnection(dbConnection);
-		} else {
-			sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] Could not flush the SQL queue: no database connection. "
-					+ writeQueue.size() + " statement(s) were not written.", null, LogLevel.SEVERE));
+	public void flushPendingWrites() {
+		synchronized (drainLock) {
+			if (ssw.getQueueSize() > 0) {
+				ssw.writeQueue();
+			}
+			int passes = 0;
+			while (!writeQueue.isEmpty() && passes < 32) {
+				passes++;
+				DatabaseConnection dbConnection = pool.getDatabaseConnection();
+				if (dbConnection != null) {
+					try {
+						saveQueue(dbConnection);
+					} finally {
+						pool.returnConnection(dbConnection);
+					}
+				} else {
+					sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "] Could not flush the SQL queue: no database connection. "
+							+ writeQueue.size() + " statement(s) were not written.", null, LogLevel.SEVERE));
+					return;
+				}
+			}
 		}
 	}
 
@@ -303,7 +313,6 @@ public class SQLWrite {
 				}
 			}
 		}
-		writeQueue.clear();
 		sdl.getEventPublisher().fireEvent(new LogEvent("[" + sdl.getName() + "]SQL queue save complete.", null, LogLevel.INFO));
 	}
 

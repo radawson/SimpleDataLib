@@ -75,6 +75,78 @@ public class TestQueuedWrites {
 		sdl.shutDown();
 	}
 
+	@Test
+	public void leftoverSyncQueueDrainsAfterSessionEndsWithoutExplicitFlush() throws Exception {
+		SimpleDataLib sdl = open("queued-writes-leftover-sync");
+		SQLWrite sw = sdl.getSQLManager().getSQLWrite();
+		createObjectsTable(sw);
+		insertObject(sw, "STONE", "default", 0, "true");
+		sw.flushPendingWrites();
+
+		sw.writeSync(true);
+		try {
+			sw.addToQueue("UPDATE hyperconomy_objects SET STOCK='100', INITIATION='false' WHERE NAME='STONE' AND ECONOMY='default'");
+		} finally {
+			sw.writeSync(false);
+		}
+
+		waitForStock(sdl, "100.0", 2000L);
+		assertEquals("false", readInitiation(sdl));
+		sdl.shutDown();
+	}
+
+	@Test
+	public void concurrentFlushAndWriteTaskPersistEveryQueuedInsert() throws Exception {
+		SimpleDataLib sdl = open("queued-writes-concurrent-flush");
+		SQLWrite sw = sdl.getSQLManager().getSQLWrite();
+		sw.writeSync(true);
+		try {
+			sw.addToQueue("CREATE TABLE IF NOT EXISTS hyperconomy_queue_items (NAME VARCHAR(255) PRIMARY KEY)");
+			sw.writeSyncQueue();
+		} finally {
+			sw.writeSync(false);
+		}
+
+		final int count = 40;
+		CountDownLatch start = new CountDownLatch(1);
+		AtomicReference<Throwable> error = new AtomicReference<Throwable>();
+		Thread writer = new Thread(() -> {
+			try {
+				assertTrue(start.await(5, TimeUnit.SECONDS));
+				for (int i = 0; i < count; i++) {
+					sw.addToQueue("INSERT INTO hyperconomy_queue_items (NAME) VALUES ('item-" + i + "')");
+				}
+			} catch (Throwable t) {
+				error.set(t);
+			}
+		}, "queue-writer");
+		Thread flusher = new Thread(() -> {
+			try {
+				assertTrue(start.await(5, TimeUnit.SECONDS));
+				sw.flushPendingWrites();
+				sw.flushPendingWrites();
+			} catch (Throwable t) {
+				error.set(t);
+			}
+		}, "queue-flusher");
+
+		writer.start();
+		flusher.start();
+		start.countDown();
+		writer.join(10000L);
+		flusher.join(10000L);
+		if (error.get() != null) {
+			throw new RuntimeException(error.get());
+		}
+
+		sw.flushPendingWrites();
+		QueryResult qr = sdl.getSQLManager().getSQLRead().select("SELECT COUNT(*) AS TOTAL FROM hyperconomy_queue_items");
+		assertTrue(qr.next());
+		assertEquals(count, qr.getInt("TOTAL"));
+		assertEquals(0, sw.getPendingWriteCount());
+		sdl.shutDown();
+	}
+
 	private static SimpleDataLib open(String name) {
 		SimpleDataLib sdl = new SimpleDataLib(name);
 		sdl.initialize();
