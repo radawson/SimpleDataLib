@@ -1,0 +1,16 @@
+name: Minecraft plugin CI
+
+on:
+  push:
+    branches: [dev, main, master]
+  pull_request:
+    branches: [dev, main, master]
+
+jobs:
+  ci:
+    uses: radawson/.github/.github/workflows/minecraft-plugin-ci.yml@main
+    with:
+      java-version: "25"
+      paper-api-version: "1.21.1"
+      build-tool: gradle
+      lint: true
